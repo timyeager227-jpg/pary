@@ -2,7 +2,6 @@
 
 // ===== Настройки =====
 const KUZ = 'https://portal.kuzstu.ru/api/';
-const TEACHER_CODE = 'PREP2026'; // только для демонстрации, это не настоящая защита
 const MOODLE = 'https://el.kuzstu.ru';
 // Звонки с расписания на kuzstu.ru; можно изменить в настройках
 const BELLS = [['09:00', '10:35'], ['10:50', '12:25'], ['13:20', '14:55'], ['15:10', '16:45'], ['17:00', '18:35'], ['18:45', '20:20'], ['20:25', '22:00']];
@@ -135,14 +134,12 @@ function register() {
   const role = select(['Я студент', 'Я преподаватель']);
   const org = select(['КузГТУ']);
   const fio = input('Твоё ФИО');
-  const code = input('Код преподавателя', 'password');
-  code.hidden = true;
   const slot = el('div');
   let chosen = null;
   const kind = () => role.value === '1' ? 'teacher' : 'group';
   const reset = () => {
     chosen = null;
-    code.hidden = role.value !== '1';
+    fio.placeholder = role.value === '1' ? 'ФИО (можно не писать, возьмём из списка)' : 'Твоё ФИО (можно не писать, возьмём из списка)';
     slot.replaceChildren(el('p', kind() === 'group' ? 'Твоя группа' : 'Найди себя по фамилии', 'muted'), finder(kind(), o => { chosen = o; }));
   };
   role.onchange = reset;
@@ -150,14 +147,13 @@ function register() {
 
   const enter = demo => {
     const teacher = role.value === '1';
-    if (!fio.value.trim()) return alert('Напиши ФИО');
-    if (teacher && code.value !== TEACHER_CODE) return alert('Неверный код преподавателя');
-    if (!demo && !chosen) return alert('Сначала нажми «Найти» и выбери из списка');
-    user = { teacher, demo, org: 'КузГТУ', name: fio.value.trim(), id: demo ? '' : chosen.id, label: demo ? 'Демо' : chosen.name };
+    if (!demo && !chosen) return alert('Сначала нажми «Найти» и выбери себя из списка');
+    if (demo && !fio.value.trim()) return alert('Напиши ФИО');
+    user = { teacher, demo, org: 'КузГТУ', name: fio.value.trim() || chosen.name, id: demo ? '' : chosen.id, label: demo ? 'Демо' : chosen.name };
     store.set('user', user);
     show('schedule');
   };
-  card(role, org, fio, code, slot,
+  card(role, org, fio, slot,
     button('Войти', () => enter(false)),
     button('Демо-режим (без сайта)', () => enter(true), 'ghost'));
 }
@@ -398,37 +394,273 @@ async function courses(root) {
   }
 }
 
-async function course(root, c) {
-  const back = button('← К курсам', () => courses(root), 'ghost');
-  root.replaceChildren(back, el('p', 'Загружаю...', 'muted'));
+async function course(root, c, scroll) {
+  const up = button('← К курсам', () => courses(root), 'ghost');
+  root.replaceChildren(up, el('p', 'Загружаю...', 'muted'));
   try {
-    const sections = await moodle('core_course_get_contents', { courseid: c.id });
-    root.replaceChildren(back, el('h1', plain(c.fullname)));
-    sections.forEach(section => {
+    c.sections = c.sections || await moodle('core_course_get_contents', { courseid: c.id });
+    root.replaceChildren(up, el('h1', plain(c.fullname)));
+    c.sections.forEach(section => {
       root.append(el('h2', plain(section.name)));
-      if (section.summary) root.append(el('p', plain(section.summary), 'pre'));
-      (section.modules || []).forEach(m => {
-        const box = itemCard(plain(m.name), plain(m.description));
-        const files = (m.contents || []).filter(f => f.type === 'file' && f.filename !== 'index.html');
-        files.forEach(f => box.append(button('📄 ' + f.filename, () => {
-          const url = new URL(f.fileurl);
-          if (url.origin === MOODLE) url.searchParams.set('token', store.get('moodle'));
-          openSite(url.href);
-        }, 'ghost')));
-        const back = () => course(root, c);
-        if (m.modname === 'page') box.append(button('📖 Читать', () => lecture(root, c, m, back)));
-        else if (m.modname === 'book') box.append(button('📖 Читать', () => book(root, c, m, back)));
-        else if (m.modname === 'quiz') box.append(button('📝 Тест и результаты', () => quizInfo(root, c, m, back)));
-        else if (!files.length && m.url) {
-          box.append(el('div', 'Тип: ' + (m.modname || 'неизвестен'), 'muted'),
-            button('Открыть на сайте', () => openSite(m.url), 'ghost'));
-        }
-        root.append(box);
-      });
+      if (plain(section.summary)) root.append(rich(section.summary, 'card lecture'));
+      (section.modules || []).forEach(m => root.append(moduleCard(root, c, m)));
     });
+    scrollTo(0, scroll || 0);
   } catch (e) {
-    root.replaceChildren(back, el('p', 'Ошибка: ' + e.message, 'muted'));
+    root.replaceChildren(up, el('p', 'Ошибка: ' + e.message, 'muted'), button('Повторить', () => course(root, c)));
   }
+}
+
+// Текст с сайта с оформлением (после очистки)
+function rich(html, cls) {
+  const box = safeHtml(html);
+  box.className = cls || 'lecture';
+  return box;
+}
+
+function moduleCard(root, c, m) {
+  const box = el('div', '', 'card');
+  const files = (m.contents || []).filter(f => f.type === 'file');
+  if (m.modname === 'label') {
+    box.append(rich(m.description || m.name));
+    return box;
+  }
+  box.append(el('b', plain(m.name)));
+  if (plain(m.description)) box.append(rich(m.description));
+
+  // Открыть на отдельном экране и потом вернуться на то же место курса
+  const read = (build, text) => box.append(button(text || '📖 Читать', () => {
+    const y = scrollY;
+    viewer(root, plain(m.name), build, () => course(root, c, y), m.url);
+  }));
+  const site = text => { if (m.url) box.append(button(text || 'Открыть на сайте', () => openSite(m.url), 'ghost')); };
+  const practical = /практич|лаборатор/i.test(m.name);
+
+  if (m.modname === 'page') {
+    if (practical) toggle(box, out => pageText(out, c, m));
+    else read(out => pageText(out, c, m));
+  } else if (m.modname === 'book') box.append(button('📖 Читать', () => book(root, c, m, () => course(root, c))));
+  else if (m.modname === 'quiz') box.append(button('📝 Тест и результаты', () => quizInfo(root, c, m, () => course(root, c))));
+  else if (m.modname === 'assign') toggle(box, out => assignText(out, c, m));
+  else if (m.modname === 'lesson') read(out => lessonText(out, c, m));
+  else if (m.modname === 'forum') toggle(box, out => forumText(out, c, m));
+  else if (m.modname === 'url' && files.length) box.append(button('🔗 Открыть ссылку', () => openSite(files[0].fileurl)));
+  else if ((m.modname === 'resource' || m.modname === 'folder') && files.length) {
+    const list = m.modname === 'folder' ? files : [files[0]];
+    list.forEach(f => {
+      const label = m.modname === 'folder' ? '📄 ' + f.filename : '';
+      if (!kindOf(f)) box.append(el('div', f.filename + ': такой формат приложение показать не может', 'muted'), button('Скачать файл', () => openSite(tokenUrl(f.fileurl)), 'ghost'));
+      else if (practical) toggle(box, out => showFile(out, f, files), label);
+      else read(out => showFile(out, f, files), label);
+    });
+  } else {
+    box.append(el('div', 'Это работает только на сайте (тип: ' + (m.modname || 'неизвестен') + ')', 'muted'));
+    site();
+  }
+  return box;
+}
+
+// Кнопка «Развернуть»: текст появляется прямо под названием
+function toggle(box, build, name) {
+  const out = el('div');
+  out.hidden = true;
+  let loaded = false;
+  const title = open => (open ? '▲ Свернуть' : '▼ Развернуть') + (name ? ' · ' + name : '');
+  const b = button(title(false), async () => {
+    out.hidden = !out.hidden;
+    b.textContent = title(!out.hidden);
+    if (out.hidden || loaded) return;
+    loaded = true;
+    out.replaceChildren(el('p', 'Загружаю...', 'muted'));
+    try { await build(out); }
+    catch (e) {
+      loaded = false;
+      out.replaceChildren(el('p', 'Не получилось: ' + e.message + '. Сверни и разверни ещё раз.', 'muted'));
+    }
+  }, 'ghost');
+  box.append(b, out);
+}
+
+async function viewer(root, title, build, back, siteUrl) {
+  const out = el('div', '', 'card');
+  out.append(el('p', 'Загружаю...', 'muted'));
+  root.replaceChildren(button('← К курсу', back, 'ghost'), el('h1', title), out, button('← К курсу', back, 'ghost'));
+  scrollTo(0, 0);
+  try { await build(out); }
+  catch (e) {
+    out.replaceChildren(el('p', 'Не получилось показать: ' + e.message, 'muted'));
+    if (siteUrl) out.append(button('Открыть на сайте', () => openSite(siteUrl), 'ghost'));
+  }
+}
+
+async function pageText(out, c, m) {
+  const data = await moodle('mod_page_get_pages_by_courses', { 'courseids[0]': c.id });
+  const page = data.pages.find(p => p.coursemodule === m.id);
+  if (!page) throw new Error('текст не найден');
+  out.replaceChildren(rich(page.content));
+}
+
+// ===== Файлы: PDF, Word, картинки, текст =====
+const PDFJS = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@6.2.108/legacy/build/';
+const MAMMOTH = 'https://cdn.jsdelivr.net/npm/mammoth@1.8.0/mammoth.browser.min.js';
+
+function tokenUrl(address) {
+  const url = new URL(address);
+  if (url.origin === MOODLE) url.searchParams.set('token', store.get('moodle'));
+  return url.href;
+}
+function kindOf(f) {
+  const ext = String(f.filename).toLowerCase().split('.').pop();
+  if (ext === 'pdf' || ext === 'docx' || ext === 'txt') return ext;
+  if (ext === 'html' || ext === 'htm') return 'html';
+  return ['png', 'jpg', 'jpeg', 'gif', 'webp'].includes(ext) ? 'image' : '';
+}
+async function getBytes(address) {
+  const url = new URL(address);
+  if (url.origin !== MOODLE) throw new Error('файл лежит не на сайте Moodle');
+  url.searchParams.set('token', store.get('moodle'));
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
+    if (!res.ok) throw new Error('сайт ответил ' + res.status);
+    return await res.arrayBuffer();
+  } catch (e) {
+    if (!isApk()) throw e;
+    // в APK есть запасной «родной» способ скачивания
+    const res = await window.Capacitor.Plugins.CapacitorHttp.get({ url: url.href, responseType: 'arraybuffer' });
+    if (res.status !== 200) throw new Error('сайт ответил ' + res.status);
+    return Uint8Array.from(atob(res.data), ch => ch.charCodeAt(0)).buffer;
+  }
+}
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const node = el('script');
+    node.src = src;
+    node.onload = resolve;
+    node.onerror = () => { node.remove(); reject(new Error('не загрузился модуль чтения файлов, проверь интернет')); };
+    document.head.append(node);
+  });
+}
+
+async function showFile(out, f, all) {
+  const kind = kindOf(f);
+  if (kind === 'image') {
+    const img = el('img');
+    img.src = tokenUrl(f.fileurl);
+    img.alt = f.filename;
+    const box = el('div', '', 'lecture');
+    box.append(img);
+    return out.replaceChildren(box);
+  }
+  const bytes = await getBytes(f.fileurl);
+  if (kind === 'txt') out.replaceChildren(el('div', new TextDecoder().decode(bytes), 'pre'));
+  else if (kind === 'html') {
+    const box = rich(new TextDecoder().decode(bytes));
+    box.querySelectorAll('img').forEach(img => {
+      const name = decodeURIComponent(img.src.split('?')[0].split('/').pop());
+      const found = (all || []).find(x => x.filename === name);
+      if (found) img.src = tokenUrl(found.fileurl);
+    });
+    out.replaceChildren(box);
+  } else if (kind === 'docx') {
+    if (!window.mammoth) await loadScript(MAMMOTH);
+    const result = await window.mammoth.convertToHtml({ arrayBuffer: bytes });
+    // картинки из Word приходят внутри самого текста
+    const doc = new DOMParser().parseFromString(result.value, 'text/html');
+    const pictures = [...doc.images].map(img => { const src = img.getAttribute('src'); img.setAttribute('src', 'picture'); return src; });
+    const box = rich(doc.body.innerHTML);
+    box.querySelectorAll('img').forEach((img, i) => { if (/^data:image\//.test(pictures[i])) img.src = pictures[i]; });
+    out.replaceChildren(box);
+  } else await showPdf(out, bytes);
+}
+
+// Страницы PDF рисуются по мере прокрутки, чтобы телефон не тормозил
+async function showPdf(out, bytes) {
+  const pdfjs = await import(PDFJS + 'pdf.min.mjs');
+  pdfjs.GlobalWorkerOptions.workerSrc = PDFJS + 'pdf.worker.min.mjs';
+  const pdf = await pdfjs.getDocument({ data: new Uint8Array(bytes), isEvalSupported: false }).promise;
+  const first = await pdf.getPage(1);
+  const base = first.getViewport({ scale: 1 });
+  const watcher = new IntersectionObserver(entries => entries.forEach(async entry => {
+    if (!entry.isIntersecting) return;
+    watcher.unobserve(entry.target);
+    const canvas = entry.target;
+    const page = await pdf.getPage(Number(canvas.dataset.page));
+    const view = page.getViewport({ scale: 1 });
+    const scale = canvas.clientWidth * Math.min(devicePixelRatio, 2) / view.width;
+    const viewport = page.getViewport({ scale });
+    canvas.width = viewport.width;
+    canvas.height = viewport.height;
+    canvas.style.aspectRatio = view.width + ' / ' + view.height;
+    await page.render({ canvas, canvasContext: canvas.getContext('2d'), viewport }).promise;
+  }), { rootMargin: '600px' });
+  out.replaceChildren();
+  for (let n = 1; n <= pdf.numPages; n++) {
+    const canvas = el('canvas', '', 'pdfpage');
+    canvas.dataset.page = n;
+    canvas.style.aspectRatio = base.width + ' / ' + base.height;
+    out.append(canvas);
+    watcher.observe(canvas);
+  }
+}
+
+// ===== Практические задания, уроки, форумы =====
+async function assignText(out, c, m) {
+  const data = await moodle('mod_assign_get_assignments', { 'courseids[0]': c.id });
+  const task = data.courses.flatMap(x => x.assignments).find(x => x.cmid === m.id);
+  if (!task) throw new Error('задание не найдено');
+  out.replaceChildren();
+  if (task.duedate) out.append(el('p', 'Сдать до: ' + new Date(task.duedate * 1000).toLocaleString('ru-RU'), 'muted'));
+  const text = [task.intro, task.activity].filter(x => plain(x) || /<img/i.test(x || '')).join('');
+  const files = [...(task.introattachments || []), ...(task.activityattachments || [])];
+  if (text) out.append(rich(text));
+  else if (!files.length) out.append(el('p', 'Преподаватель не добавил текст задания', 'muted'));
+  files.forEach(f => {
+    if (kindOf(f)) toggle(out, box => showFile(box, f, files), f.filename);
+    else out.append(button('Скачать ' + f.filename, () => openSite(tokenUrl(f.fileurl)), 'ghost'));
+  });
+  out.append(button('Сдать работу на сайте', () => openSite(m.url), 'ghost'));
+}
+
+async function forumText(out, c, m) {
+  const forums = await moodle('mod_forum_get_forums_by_courses', { 'courseids[0]': c.id });
+  const forum = forums.find(x => x.cmid === m.id);
+  if (!forum) throw new Error('форум не найден');
+  const { discussions } = await moodle('mod_forum_get_forum_discussions', { forumid: forum.id });
+  out.replaceChildren();
+  if (!discussions.length) out.append(el('p', 'Сообщений пока нет', 'muted'));
+  discussions.forEach(d => out.append(el('h2', plain(d.name)), el('p', plain(d.userfullname), 'muted'), rich(d.message)));
+  out.append(button('Написать на сайте', () => openSite(m.url), 'ghost'));
+}
+
+// Урок: читаем страницы с текстом по порядку, на вопросы приложение не отвечает
+async function lessonText(out, c, m) {
+  const data = await moodle('mod_lesson_get_lessons_by_courses', { 'courseids[0]': c.id });
+  const lesson = data.lessons.find(x => x.coursemodule === m.id);
+  if (!lesson) throw new Error('урок не найден');
+  if (lesson.timelimit || lesson.usepassword) throw new Error('у урока таймер или пароль');
+  let launched = false;
+  const ask = async (fn, params) => {
+    try { return await moodle(fn, params); }
+    catch (e) {
+      if (launched) throw e;
+      launched = true;
+      await moodle('mod_lesson_launch_attempt', { lessonid: lesson.id });
+      return moodle(fn, params);
+    }
+  };
+  const pages = (await ask('mod_lesson_get_pages', { lessonid: lesson.id })).pages.map(x => x.page);
+  const byId = new Map(pages.map(p => [p.id, p]));
+  const ordered = [];
+  for (let p = pages.find(x => !x.prevpageid); p && !ordered.includes(p); p = byId.get(p.nextpageid)) ordered.push(p);
+  const texts = ordered.filter(p => p.qtype === 20);
+  if (!texts.length) throw new Error('в уроке нет страниц с текстом');
+  const parts = [];
+  for (const p of texts) {
+    const page = await ask('mod_lesson_get_page_data', { lessonid: lesson.id, pageid: p.id, returncontents: 1 });
+    parts.push(el('h2', plain(p.title)), rich((page.page && page.page.contents) || page.pagecontent));
+  }
+  out.replaceChildren(...parts);
+  if (ordered.length > texts.length) out.append(el('p', 'В уроке есть вопросы, на них отвечают на сайте.', 'muted'), button('Открыть на сайте', () => openSite(m.url), 'ghost'));
 }
 
 // Очищаем HTML с сайта: без скриптов и обработчиков, файлы получают токен
@@ -461,22 +693,6 @@ function safeHtml(html, question) {
   const box = el('div', '', question ? 'card lecture question' : 'card lecture');
   box.append(...doc.body.childNodes);
   return box;
-}
-
-async function lecture(root, c, m, back) {
-  const top = button('← К курсу', back, 'ghost');
-  root.replaceChildren(top, el('p', 'Загружаю лекцию...', 'muted'));
-  scrollTo(0, 0);
-  try {
-    const data = await moodle('mod_page_get_pages_by_courses', { 'courseids[0]': c.id });
-    const page = data.pages.find(p => p.coursemodule === m.id);
-    if (!page) throw new Error('лекция не найдена');
-    root.replaceChildren(top, el('h1', plain(page.name)));
-    if (plain(page.intro)) root.append(el('p', plain(page.intro), 'muted'));
-    root.append(safeHtml(page.content), button('← К курсу', back, 'ghost'));
-  } catch (e) {
-    root.replaceChildren(top, el('p', 'Ошибка: ' + e.message, 'muted'), button('Открыть на сайте', () => openSite(m.url), 'ghost'));
-  }
 }
 
 // Лекции типа «книга»: загружаем все главы подряд
@@ -800,7 +1016,7 @@ function drawReport(box, rows) {
     const grid = el('div', '', 'kt');
     row.points.forEach((point, i) => {
       const value = Number(point.rating);
-      const level = !point.rating || Number.isNaN(value) ? '' : value >= 90 ? 'top' : value >= 75 ? 'good' : value >= 60 ? 'mid' : 'low';
+      const level = !point.rating || Number.isNaN(value) ? '' : value >= 90 ? 'top' : value >= 80 ? 'good' : value >= 60 ? 'mid' : 'low';
       const cell = el('div', '', 'point ' + level);
       cell.append(el('small', 'КТ ' + (i + 1)), el('b', point.rating || '–'), el('small', point.missed ? 'проп. ' + point.missed : ' '));
       grid.append(cell);
