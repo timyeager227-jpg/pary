@@ -712,8 +712,9 @@ async function portalRequest(url, form) {
   const res = form
     ? await http.post({ ...options, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, data: new URLSearchParams(form).toString() })
     : await http.get(options);
-  if (res.status >= 400) throw new Error('портал ответил ' + res.status);
-  return { html: String(res.data), url: res.url || url };
+  // 401 и 403 портал присылает вместе со страницей входа, это не поломка
+  if (res.status >= 400 && res.status !== 401 && res.status !== 403) throw new Error('портал ответил ' + res.status);
+  return { html: String(res.data), url: res.url || url, status: res.status };
 }
 const parseHtml = html => new DOMParser().parseFromString(html, 'text/html');
 async function portalForget() {
@@ -747,6 +748,7 @@ async function portalLogin(login, password) {
   });
   const page = await portalRequest(action.href, data);
   if (parseHtml(page.html).querySelector('input[type=password]')) throw new Error('неверный логин или пароль');
+  if (page.status >= 400) throw new Error('портал не пустил (код ' + page.status + ')');
 
   let id = reportId(page);
   const links = [...parseHtml(page.html).querySelectorAll('a[href]')].map(a => {
