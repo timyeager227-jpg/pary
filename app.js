@@ -134,37 +134,59 @@ function register() {
   const role = select(['Я студент', 'Я преподаватель']);
   const org = select(['КузГТУ']);
   const fio = input('Твоё ФИО');
+  const proof = el('div', '', 'card');
+  const proofLogin = input('Логин Moodle (el.kuzstu.ru)');
+  const proofPass = input('Пароль Moodle', 'password');
+  proof.append(el('p', 'Чтобы войти как преподаватель, подтверди, что это ты: войди своим логином и паролем от Moodle. Пароль уходит только на el.kuzstu.ru, приложение его не запоминает.', 'muted'), proofLogin, proofPass);
+  proof.hidden = true;
   const slot = el('div');
   let chosen = null;
   const kind = () => role.value === '1' ? 'teacher' : 'group';
   const reset = () => {
     chosen = null;
+    proof.hidden = role.value !== '1';
     fio.placeholder = role.value === '1' ? 'ФИО (можно не писать, возьмём из списка)' : 'Твоё ФИО (можно не писать, возьмём из списка)';
     slot.replaceChildren(el('p', kind() === 'group' ? 'Твоя группа' : 'Найди себя по фамилии', 'muted'), finder(kind(), o => { chosen = o; }));
   };
   role.onchange = reset;
-  reset();
 
-  const enter = demo => {
+  // совпадает ли имя из Moodle с преподавателем, выбранным из списка
+  const norm = s => String(s).toLowerCase().replace(/ё/g, 'е').replace(/[^a-zа-я ]/g, ' ').split(/\s+/).filter(Boolean);
+  const sameName = (listName, moodleName) => {
+    const [surname, ...rest] = norm(listName);
+    const words = norm(moodleName);
+    if (!surname || !words.includes(surname)) return false;
+    const initial = rest.length ? rest[0][0] : '';
+    return !initial || words.some(w => w !== surname && w[0] === initial);
+  };
+  const enter = async () => {
     const teacher = role.value === '1';
-    if (!demo && !chosen) return alert('Сначала нажми «Найти» и выбери себя из списка');
-    if (demo && !fio.value.trim()) return alert('Напиши ФИО');
-    user = { teacher, demo, org: 'КузГТУ', name: fio.value.trim() || chosen.name, id: demo ? '' : chosen.id, label: demo ? 'Демо' : chosen.name };
+    if (!chosen) return alert('Сначала нажми «Найти» и выбери себя из списка');
+    if (teacher) {
+      if (!proofLogin.value.trim() || !proofPass.value) return alert('Введи логин и пароль от Moodle для подтверждения');
+      enterBtn.disabled = true;
+      try {
+        const data = await moodlePost('/login/token.php', { username: proofLogin.value.trim(), password: proofPass.value, service: 'moodle_mobile_app' });
+        if (!data.token) throw new Error('неверный логин или пароль');
+        const info = await moodlePost('/webservice/rest/server.php', { wstoken: data.token, wsfunction: 'core_webservice_get_site_info', moodlewsrestformat: 'json' });
+        if (!info.fullname || !sameName(chosen.name, info.fullname)) throw new Error('этот аккаунт Moodle принадлежит не выбранному преподавателю');
+      } catch (e) {
+        enterBtn.disabled = false;
+        return alert('Вход преподавателя не выполнен: ' + e.message);
+      }
+      proofPass.value = '';
+      enterBtn.disabled = false;
+    }
+    user = { teacher, verified: teacher, org: 'КузГТУ', name: fio.value.trim() || chosen.name, id: chosen.id, label: chosen.name };
     store.set('user', user);
     show('schedule');
   };
-  card(role, org, fio, slot,
-    button('Войти', () => enter(false)),
-    button('Демо-режим (без сайта)', () => enter(true), 'ghost'));
+  const enterBtn = button('Войти', enter);
+  card(role, org, fio, proof, slot, enterBtn);
+  reset();
 }
 
 // ===== Расписание =====
-const DEMO = [
-  { day_number: 1, lesson_number: 1, subject: 'Информатика', place: '1201' },
-  { day_number: 1, lesson_number: 2, subject: 'Математика', place: '1305' },
-  { day_number: 2, lesson_number: 1, subject: 'Физика', place: '2104' },
-  { day_number: 4, lesson_number: 3, subject: 'Базы данных', place: '1210' }
-];
 const isoToday = () => new Date().toLocaleDateString('sv-SE');
 
 function lessonDate(item) {
@@ -235,7 +257,7 @@ function drawLessons(box, lessons) {
 }
 
 // Показывает расписание: сначала сохранённое, потом свежее с сайта
-function scheduleView(parent, kind, id, demo) {
+function scheduleView(parent, kind, id) {
   const cacheKey = 'sch:' + kind + ':' + id;
   const bar = el('div');
   const status = el('p', '', 'muted');
@@ -257,7 +279,6 @@ function scheduleView(parent, kind, id, demo) {
     noLessons(list, date);
   }
   async function load() {
-    if (demo) { lessons = DEMO; status.textContent = 'ДЕМО: пары выдуманы'; refresh.hidden = true; return draw(); }
     const saved = store.get(cacheKey);
     if (saved) { lessons = saved.lessons; status.textContent = 'Сохранено ' + saved.time; draw(); }
     else status.textContent = 'Загружаю...';
@@ -279,7 +300,7 @@ function scheduleView(parent, kind, id, demo) {
 
 function scheduleTab() {
   app.append(el('h1', 'Расписание'), el('p', user.label, 'muted'));
-  scheduleView(app, user.teacher ? 'teacher' : 'group', user.id, user.demo);
+  scheduleView(app, user.teacher ? 'teacher' : 'group', user.id);
 }
 
 let searchKind = 'group';
@@ -289,7 +310,7 @@ function searchTab() {
   let chosen = null;
   const open = button('Показать расписание', () => {
     result.replaceChildren(el('h1', chosen.name));
-    scheduleView(result, searchKind, chosen.id, false);
+    scheduleView(result, searchKind, chosen.id);
   });
   open.disabled = true;
   card(finder(searchKind, o => { chosen = o; open.disabled = !o; }), open);
@@ -1166,31 +1187,6 @@ function settingsTab() {
 
   app.append(el('h2', 'Звонки'));
   bellsCard();
-
-  app.append(el('h2', 'Связь с сайтами'));
-  const report = el('div', '', 'pre muted');
-  card(el('b', 'Проверка связи'), button('Проверить', async () => {
-    report.textContent = 'Проверяю...';
-    const lines = [];
-    const check = async (name, job) => {
-      try { lines.push('✅ ' + name + ': ' + await job()); }
-      catch (e) { lines.push('❌ ' + name + ': ' + e.message); }
-      report.textContent = lines.join('\n');
-    };
-    if (user.id) await check('Расписание', async () => 'получено записей: ' + asList(await kuz(KINDS[user.teacher ? 'teacher' : 'group'].load + encodeURIComponent(user.id))).length);
-    else lines.push('Расписание: в демо-режиме не проверяется');
-    await check('Moodle', async () => {
-      const data = await moodlePost('/login/token.php', { username: '', password: '', service: 'moodle_mobile_app' });
-      if (!data.token && data.errorcode !== 'invalidlogin') throw new Error(data.error || 'неожиданный ответ');
-      return 'связь есть';
-    });
-  }, 'ghost'), report,
-    button('Скопировать ответ сайта', async () => {
-      const raw = lastRaw || 'нет данных';
-      try { await navigator.clipboard.writeText(raw); alert('Скопировано'); }
-      catch (e) { prompt('Скопируй вручную', raw); }
-    }, 'ghost'));
-
 }
 
 function bellsCard() {
@@ -1219,7 +1215,10 @@ function show(tab) {
     if (!confirm('Идёт тест. Несохранённые ответы пропадут, а таймер продолжит идти. Выйти?')) return;
     stopQuiz();
   }
+  if (user && (user.demo || !user.id || (user.teacher && !user.verified))) { user = null; store.del('user'); return register(); }
+  if (user && user.teacher && ['moodle', 'kt'].includes(tab)) tab = 'schedule';
   nav.hidden = false;
+  nav.querySelectorAll('button').forEach(b => { b.hidden = !!(user && user.teacher && ['moodle', 'kt'].includes(b.dataset.tab)); });
   app.replaceChildren();
   nav.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.tab === (tab === 'settings' ? 'profile' : tab)));
   tabs[tab]();
